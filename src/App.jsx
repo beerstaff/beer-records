@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Trophy, Upload, Plus, ArrowLeft, Calendar, User, Loader2, X, ImageOff, Search, Camera, Mail, CheckCircle2, Trash2, Pencil, Check, Medal, Scroll, MapPin, MessageCircle } from "lucide-react";
+import { Trophy, Upload, Plus, ArrowLeft, Calendar, User, Loader2, X, ImageOff, Search, Camera, Mail, CheckCircle2, Trash2, Pencil, Check, Medal, Scroll, MapPin, MessageCircle, Flag, LogIn, LogOut, ShieldCheck } from "lucide-react";
 import exifr from "exifr";
 import { MapContainer, TileLayer, Marker, Popup, useMap } from "react-leaflet";
 import L from "leaflet";
@@ -78,13 +78,19 @@ function resizeImage(file, maxDim = 900, quality = 0.75) {
   });
 }
 
+// Wording only. The delay itself is enforced in the database (see
+// supabase-schema-location-privacy-1-views.sql) - change both together.
+const LOCATION_DELAY_DAYS = 14;
+
 const POSTING_RULES = [
+  "You must be 18 or over. Anyone can browse, but you need a free account to post, react or comment.",
   "Be honest — records should be genuine, not made up for a laugh.",
   "Include a real photo as evidence, not a stock image or someone else's photo.",
   "Keep descriptions and photos appropriate — nothing offensive, cruel, or NSFW.",
   "Records and comments should stay good-natured. No targeting or embarrassing other members without their consent.",
+  "See something that breaks the rules? Tap the flag on a post to report it. Moderators can remove posts and comments.",
   "Drink responsibly — this is meant to be fun, not a reason to overdo it.",
-  "Photos can carry hidden location data from your phone's camera, which the site may show publicly (with a map link) — check your photo before uploading if you'd rather not share exactly where it was taken.",
+  `Location privacy: if your photo contains GPS data, or you choose to share your location, the exact coordinates are saved. To protect people, locations stay hidden for the first ${LOCATION_DELAY_DAYS} days after a post, then show publicly as a map pin. Do not share a location at or near your home. Any signed-in member can remove a location from a record at any time.`,
 ];
 
 const RECORD_RULES = [
@@ -154,22 +160,81 @@ export default function App() {
   const [commentsByLegend, setCommentsByLegend] = useState({});
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [username, setUsername] = useState(() => {
-    try {
-      return localStorage.getItem("myUsername") || null;
-    } catch {
-      return null;
-    }
-  });
+  const [session, setSession] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authNotice, setAuthNotice] = useState("");
+  const [reports, setReports] = useState([]);
+  const authReturnRef = useRef("home");
   const [view, setView] = useState(() => {
     try {
-      if (localStorage.getItem("hasSeenRules") !== "true") return "rules";
-      if (!localStorage.getItem("myUsername")) return "chooseUsername";
-      return "home";
+      return localStorage.getItem("hasSeenRules") === "true" ? "home" : "rules";
     } catch {
       return "home";
     }
   });
+
+  const username = profile?.username ?? null;
+  const currentUserId = session?.user?.id ?? null;
+  const isModerator = !!profile?.is_moderator;
+
+  // Send a signed-out visitor to the sign-in page, remembering where they were.
+  function requireAuth(message) {
+    if (session) return true;
+    authReturnRef.current = view === "auth" ? "home" : view;
+    setAuthNotice(message || "Sign in to do that.");
+    setView("auth");
+    return false;
+  }
+
+  // Keep track of who is signed in.
+  useEffect(() => {
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data.session);
+      setAuthReady(true);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((event, newSession) => {
+      setSession(newSession);
+      if (event === "PASSWORD_RECOVERY") setView("resetPassword");
+      if (event === "SIGNED_IN") setView((v) => (v === "auth" ? authReturnRef.current : v));
+    });
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
+
+  // Look up the signed-in person's profile (username, moderator or not).
+  useEffect(() => {
+    const uid = session?.user?.id;
+    if (!uid) {
+      setProfile(null);
+      return;
+    }
+    let active = true;
+    supabase
+      .from("profiles")
+      .select("username, is_moderator")
+      .eq("id", uid)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (active) setProfile(data || null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [session?.user?.id]);
+
+  // Moderators also load the list of open reports.
+  useEffect(() => {
+    if (!isModerator) {
+      setReports([]);
+      return;
+    }
+    loadReports();
+  }, [isModerator]);
   const [selectedCategory, setSelectedCategory] = useState(null);
   const [selectedProfileName, setSelectedProfileName] = useState(null);
   const [profileBackView, setProfileBackView] = useState("home");
@@ -201,9 +266,7 @@ export default function App() {
     if (token) {
       setUnsubscribeState("working");
       supabase
-        .from("subscribers")
-        .delete()
-        .eq("unsubscribe_token", token)
+        .rpc("unsubscribe", { p_token: token })
         .then(({ error }) => setUnsubscribeState(error ? "error" : "done"));
     }
   }, []);
@@ -219,8 +282,8 @@ export default function App() {
       if (catErr) throw catErr;
 
       const { data: recs, error: recErr } = await supabase
-        .from("records")
-        .select("id, category, title, holder_name, description, photo, reactions, created_at, location_label, latitude, longitude")
+        .from("records_public")
+        .select("id, category, title, holder_name, description, photo, reactions, created_at, has_location, location_visible_from, location_label, latitude, longitude, user_id")
         .order("created_at", { ascending: false });
       if (recErr) throw recErr;
 
@@ -245,6 +308,9 @@ export default function App() {
           locationLabel: row.location_label,
           latitude: row.latitude,
           longitude: row.longitude,
+          hasLocation: row.has_location,
+          locationVisibleFrom: row.location_visible_from,
+          userId: row.user_id,
         };
         grouped[row.category] = grouped[row.category] || [];
         grouped[row.category].push(entry);
@@ -254,7 +320,7 @@ export default function App() {
       setRecordsByCategory(grouped);
 
       const { data: legendRows, error: legendErr } = await supabase
-        .from("legends")
+        .from("legends_public")
         .select("*")
         .order("created_at", { ascending: false });
       if (!legendErr) {
@@ -344,7 +410,7 @@ export default function App() {
         // location manually (e.g. via "use my current location").
         latitude: f.latitude ?? gps?.latitude ?? null,
         longitude: f.longitude ?? gps?.longitude ?? null,
-        locationFromPhoto: !!gps,
+        locationFromPhoto: f.latitude == null ? !!gps : f.locationFromPhoto,
       }));
     } catch {
       setSaveError("Couldn't process that image, try a different photo.");
@@ -355,6 +421,7 @@ export default function App() {
 
   async function handleSubmitRecord(e) {
     e.preventDefault();
+    if (!requireAuth("Sign in to post a record.")) return;
     const category = (form.newCategory.trim() || form.categoryChoice).trim();
     if (!category || !form.title.trim() || !username || !form.description.trim() || !form.photo) {
       setSaveError("Fill in every field and add a photo before submitting.");
@@ -364,10 +431,9 @@ export default function App() {
     setSaveError("");
     try {
       if (!categories.includes(category)) {
-        const { error: catInsertErr } = await supabase
-          .from("categories")
-          .upsert({ name: category }, { onConflict: "name" });
-        if (catInsertErr) throw catInsertErr;
+        // 23505 just means someone created the same category a moment ago - fine.
+        const { error: catInsertErr } = await supabase.from("categories").insert({ name: category });
+        if (catInsertErr && catInsertErr.code !== "23505") throw catInsertErr;
       }
 
       const { error: recErr } = await supabase.from("records").insert({
@@ -395,6 +461,7 @@ export default function App() {
   }
 
   async function handleReact(category, entryId, key) {
+    if (!requireAuth("Sign in to react.")) return;
     const entries = recordsByCategory[category] || [];
     const entry = entries.find((e) => e.id === entryId);
     if (!entry) return;
@@ -406,7 +473,7 @@ export default function App() {
       [category]: prev[category].map((e) => (e.id === entryId ? { ...e, reactions: nextReactions } : e)),
     }));
 
-    const { error } = await supabase.from("records").update({ reactions: nextReactions }).eq("id", entryId);
+    const { error } = await supabase.rpc("add_record_reaction", { p_id: entryId, p_key: key });
     if (error) {
       // revert on failure
       setRecordsByCategory((prev) => ({
@@ -416,15 +483,8 @@ export default function App() {
     }
   }
 
-  const DELETE_PASSCODE = "8332";
-
   async function handleDelete(category, entryId) {
-    const entered = window.prompt("Enter the passcode to delete this record:");
-    if (entered === null) return; // cancelled
-    if (entered !== DELETE_PASSCODE) {
-      alert("Incorrect passcode. Record not deleted.");
-      return;
-    }
+    if (!window.confirm("Delete this record permanently? This can't be undone.")) return;
 
     const previousEntries = recordsByCategory[category] || [];
     setRecordsByCategory((prev) => ({
@@ -432,11 +492,10 @@ export default function App() {
       [category]: prev[category].filter((e) => e.id !== entryId),
     }));
 
-    const { error } = await supabase.from("records").delete().eq("id", entryId);
-    if (error) {
-      // revert on failure
+    const { data, error } = await supabase.from("records").delete().eq("id", entryId).select("id");
+    if (error || !data || data.length === 0) {
       setRecordsByCategory((prev) => ({ ...prev, [category]: previousEntries }));
-      alert("Couldn't delete that record. Try again.");
+      alert(error ? "Couldn't delete that record. Try again." : "You can only delete your own records.");
     }
   }
 
@@ -475,42 +534,77 @@ export default function App() {
   }
 
   async function handleAddLegend(legend) {
-    const { data, error } = await supabase.from("legends").insert(legend).select().single();
+    if (!requireAuth("Sign in to add a legend.")) return { ok: false, message: "Sign in first." };
+    const { error } = await supabase.from("legends").insert(legend);
     if (error) return { ok: false, message: "Couldn't save that legend. Try again." };
-    setLegends((prev) => [data, ...prev]);
+    // Re-read through the privacy view so the new legend appears with its location hidden.
+    const { data: rows } = await supabase
+      .from("legends_public")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (rows) setLegends(rows);
     return { ok: true };
   }
 
-  async function handleDeleteLegend(id) {
-    const entered = window.prompt("Enter the passcode to delete this legend:");
-    if (entered === null) return;
-    if (entered !== DELETE_PASSCODE) {
-      alert("Incorrect passcode. Not deleted.");
+  // Any signed-in member can remove a location from a record or legend.
+  async function handleRemoveLocation(category, entryId) {
+    if (!requireAuth("Sign in to remove a location.")) return;
+    if (!window.confirm("Remove the location from this record? This can't be undone.")) return;
+    const { error } = await supabase.rpc("remove_location", { p_kind: "record", p_id: entryId });
+    if (error) {
+      alert("Couldn't remove the location. Try again.");
       return;
     }
+    setRecordsByCategory((prev) => ({
+      ...prev,
+      [category]: prev[category].map((e) =>
+        e.id === entryId ? { ...e, latitude: null, longitude: null, locationLabel: null, hasLocation: false } : e
+      ),
+    }));
+  }
+
+  async function handleRemoveLegendLocation(legendId) {
+    if (!requireAuth("Sign in to remove a location.")) return;
+    if (!window.confirm("Remove the location from this legend? This can't be undone.")) return;
+    const { error } = await supabase.rpc("remove_location", { p_kind: "legend", p_id: legendId });
+    if (error) {
+      alert("Couldn't remove the location. Try again.");
+      return;
+    }
+    setLegends((prev) =>
+      prev.map((l) =>
+        l.id === legendId ? { ...l, latitude: null, longitude: null, location_label: null, has_location: false } : l
+      )
+    );
+  }
+
+  async function handleDeleteLegend(id) {
+    if (!window.confirm("Delete this legend permanently? This can't be undone.")) return;
     const previous = legends;
     setLegends((prev) => prev.filter((l) => l.id !== id));
-    const { error } = await supabase.from("legends").delete().eq("id", id);
-    if (error) {
+    const { data, error } = await supabase.from("legends").delete().eq("id", id).select("id");
+    if (error || !data || data.length === 0) {
       setLegends(previous);
-      alert("Couldn't delete that legend. Try again.");
+      alert(error ? "Couldn't delete that legend. Try again." : "You can only delete your own legends.");
     }
   }
 
   async function handleReactLegend(legendId, key) {
+    if (!requireAuth("Sign in to react.")) return;
     const legend = legends.find((l) => l.id === legendId);
     if (!legend) return;
     const nextReactions = { ...emptyReactions(), ...legend.reactions, [key]: (legend.reactions?.[key] || 0) + 1 };
 
     setLegends((prev) => prev.map((l) => (l.id === legendId ? { ...l, reactions: nextReactions } : l)));
 
-    const { error } = await supabase.from("legends").update({ reactions: nextReactions }).eq("id", legendId);
+    const { error } = await supabase.rpc("add_legend_reaction", { p_id: legendId, p_key: key });
     if (error) {
       setLegends((prev) => prev.map((l) => (l.id === legendId ? legend : l)));
     }
   }
 
   async function handleAddLegendComment(legendId, commenterName, commentText) {
+    if (!requireAuth("Sign in to comment.")) return { ok: false };
     const { data, error } = await supabase
       .from("comments")
       .insert({ legend_id: legendId, commenter_name: commenterName, comment_text: commentText })
@@ -525,25 +619,21 @@ export default function App() {
   }
 
   async function handleDeleteLegendComment(legendId, commentId) {
-    const entered = window.prompt("Enter the passcode to delete this comment:");
-    if (entered === null) return;
-    if (entered !== DELETE_PASSCODE) {
-      alert("Incorrect passcode. Not deleted.");
-      return;
-    }
+    if (!window.confirm("Delete this comment?")) return;
     const previous = commentsByLegend[legendId] || [];
     setCommentsByLegend((prev) => ({
       ...prev,
       [legendId]: prev[legendId].filter((c) => c.id !== commentId),
     }));
-    const { error } = await supabase.from("comments").delete().eq("id", commentId);
-    if (error) {
+    const { data, error } = await supabase.from("comments").delete().eq("id", commentId).select("id");
+    if (error || !data || data.length === 0) {
       setCommentsByLegend((prev) => ({ ...prev, [legendId]: previous }));
-      alert("Couldn't delete that comment. Try again.");
+      alert(error ? "Couldn't delete that comment. Try again." : "You can only delete your own comments.");
     }
   }
 
   async function handleAddComment(recordId, commenterName, commentText) {
+    if (!requireAuth("Sign in to comment.")) return { ok: false };
     const { data, error } = await supabase
       .from("comments")
       .insert({ record_id: recordId, commenter_name: commenterName, comment_text: commentText })
@@ -558,22 +648,86 @@ export default function App() {
   }
 
   async function handleDeleteComment(recordId, commentId) {
-    const entered = window.prompt("Enter the passcode to delete this comment:");
-    if (entered === null) return;
-    if (entered !== DELETE_PASSCODE) {
-      alert("Incorrect passcode. Not deleted.");
-      return;
-    }
+    if (!window.confirm("Delete this comment?")) return;
     const previous = commentsByRecord[recordId] || [];
     setCommentsByRecord((prev) => ({
       ...prev,
       [recordId]: prev[recordId].filter((c) => c.id !== commentId),
     }));
-    const { error } = await supabase.from("comments").delete().eq("id", commentId);
-    if (error) {
+    const { data, error } = await supabase.from("comments").delete().eq("id", commentId).select("id");
+    if (error || !data || data.length === 0) {
       setCommentsByRecord((prev) => ({ ...prev, [recordId]: previous }));
-      alert("Couldn't delete that comment. Try again.");
+      alert(error ? "Couldn't delete that comment. Try again." : "You can only delete your own comments.");
     }
+  }
+
+  async function handleSignOut() {
+    await supabase.auth.signOut();
+    setView("home");
+  }
+
+  // Reports: any signed-in member can flag a post; moderators review them.
+  async function handleReport(targetType, targetId, reason, details) {
+    if (!requireAuth("Sign in to report a post.")) return "auth";
+    const { error } = await supabase
+      .from("reports")
+      .insert({ target_type: targetType, target_id: targetId, reason, details: details || null });
+    if (!error) return "ok";
+    return error.code === "23505" ? "duplicate" : "error";
+  }
+
+  async function loadReports() {
+    const { data, error } = await supabase
+      .from("reports")
+      .select("*")
+      .eq("resolved", false)
+      .order("created_at", { ascending: false });
+    if (!error) setReports(data || []);
+  }
+
+  // Mark every open report about the same post as dealt with.
+  async function resolveReportsFor(report) {
+    const { error } = await supabase
+      .from("reports")
+      .update({ resolved: true })
+      .eq("target_type", report.target_type)
+      .eq("target_id", report.target_id);
+    if (!error) {
+      setReports((prev) => prev.filter((r) => !(r.target_type === report.target_type && r.target_id === report.target_id)));
+    }
+  }
+
+  async function handleModerationDelete(report) {
+    if (!window.confirm("Delete this post permanently? This can't be undone.")) return;
+    const table = report.target_type === "record" ? "records" : report.target_type === "legend" ? "legends" : "comments";
+    const { error } = await supabase.from(table).delete().eq("id", report.target_id);
+    if (error) {
+      alert("Couldn't delete that post. Try again.");
+      return;
+    }
+    const id = report.target_id;
+    if (report.target_type === "record") {
+      setRecordsByCategory((prev) => {
+        const next = {};
+        Object.entries(prev).forEach(([cat, entries]) => {
+          next[cat] = entries.filter((e) => e.id !== id);
+        });
+        return next;
+      });
+    } else if (report.target_type === "legend") {
+      setLegends((prev) => prev.filter((l) => l.id !== id));
+    } else {
+      const dropComment = (map) => {
+        const next = {};
+        Object.entries(map).forEach(([key, list]) => {
+          next[key] = list.filter((c) => c.id !== id);
+        });
+        return next;
+      };
+      setCommentsByRecord(dropComment);
+      setCommentsByLegend(dropComment);
+    }
+    await resolveReportsFor(report);
   }
 
   if (unsubscribeState === "working" || unsubscribeState === "done" || unsubscribeState === "error") {
@@ -618,25 +772,46 @@ export default function App() {
               <Trophy size={22} />
             </div>
             <div>
-              <h1 className="text-lg sm:text-xl font-bold text-amber-950 leading-tight">Book of Guinless Records</h1>
-              <p className="text-xs text-amber-700">A club record for every glass raised</p>
+              <h1 className="text-lg sm:text-xl font-bold text-amber-950 leading-tight">Hold my Pint</h1>
+              <p className="text-xs text-amber-700">Pint records worth bragging about</p>
             </div>
           </button>
           {view !== "submit" &&
             view !== "subscribe" &&
             view !== "rules" &&
             view !== "addLegend" &&
-            view !== "chooseUsername" && (
+            view !== "auth" &&
+            view !== "resetPassword" && (
             <div className="flex items-center gap-2 flex-shrink-0 flex-wrap">
-              {username && (
-                <button
-                  onClick={() => setView("chooseUsername")}
-                  title="Change username"
-                  className="flex items-center gap-1 text-xs text-neutral-500 hover:text-amber-800 px-2 py-2"
-                >
-                  <User size={14} /> {username}
-                </button>
-              )}
+              {authReady &&
+                (session ? (
+                  <>
+                    {username && (
+                      <button
+                        onClick={() => openProfile(username)}
+                        title="Your profile"
+                        className="flex items-center gap-1 text-xs text-neutral-600 hover:text-amber-800 px-2 py-2"
+                      >
+                        <User size={14} /> {username}
+                        {isModerator && <ShieldCheck size={13} className="text-amber-700" title="Moderator" />}
+                      </button>
+                    )}
+                    <button
+                      onClick={handleSignOut}
+                      title="Sign out"
+                      className="flex items-center gap-1 text-xs text-neutral-500 hover:text-red-600 px-1 py-2"
+                    >
+                      <LogOut size={14} /> Sign out
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => requireAuth("Sign in or create an account to post, react and comment.")}
+                    className="flex items-center gap-1 text-sm text-amber-800 hover:underline px-2 py-2"
+                  >
+                    <LogIn size={15} /> Sign in
+                  </button>
+                ))}
               <button
                 onClick={() => setView("subscribe")}
                 className="flex items-center gap-1 border border-amber-300 text-amber-800 hover:bg-amber-50 px-3 py-2 rounded-lg text-sm font-medium transition"
@@ -644,7 +819,10 @@ export default function App() {
                 <Mail size={16} /> Get updates
               </button>
               <button
-                onClick={() => openSubmit(view === "category" ? selectedCategory : "")}
+                onClick={() => {
+                  if (!requireAuth("Sign in to post a record.")) return;
+                  openSubmit(view === "category" ? selectedCategory : "");
+                }}
                 className="flex items-center gap-1 bg-amber-800 hover:bg-amber-900 text-white px-3 py-2 rounded-lg text-sm font-medium transition"
               >
                 <Plus size={16} /> New record
@@ -653,13 +831,23 @@ export default function App() {
           )}
         </div>
 
-        {(view === "home" || view === "category" || view === "legends" || view === "leaderboard" || view === "map") && (
+        {(view === "home" || view === "category" || view === "legends" || view === "leaderboard" || view === "map" || view === "moderation") && (
           <nav className="flex gap-1 mt-4 -mb-4 border-b border-amber-100 overflow-x-auto">
             {[
               { key: "home", label: "Records", icon: Trophy, matches: ["home", "category"] },
               { key: "legends", label: "Legends", icon: Scroll, matches: ["legends"] },
               { key: "leaderboard", label: "Leaderboard", icon: Medal, matches: ["leaderboard"] },
               { key: "map", label: "Map", icon: MapPin, matches: ["map"] },
+              ...(isModerator
+                ? [
+                    {
+                      key: "moderation",
+                      label: reports.length > 0 ? `Moderation (${reports.length})` : "Moderation",
+                      icon: ShieldCheck,
+                      matches: ["moderation"],
+                    },
+                  ]
+                : []),
             ].map((tab) => {
               const isActive = tab.matches.includes(view);
               const Icon = tab.icon;
@@ -718,6 +906,11 @@ export default function App() {
           onDeleteComment={handleDeleteComment}
           onOpenProfile={openProfile}
           username={username}
+          onRemoveLocation={handleRemoveLocation}
+          currentUserId={currentUserId}
+          isModerator={isModerator}
+          onReport={handleReport}
+          onRequireAuth={(msg) => requireAuth(typeof msg === "string" ? msg : "Sign in to continue.")}
         />
       )}
 
@@ -725,7 +918,9 @@ export default function App() {
         <LegendsView
           legends={legends}
           onBack={() => setView("home")}
-          onAdd={() => setView("addLegend")}
+          onAdd={() => {
+            if (requireAuth("Sign in to add a legend.")) setView("addLegend");
+          }}
           onDelete={handleDeleteLegend}
           onReact={handleReactLegend}
           commentsByLegend={commentsByLegend}
@@ -733,10 +928,19 @@ export default function App() {
           onDeleteComment={handleDeleteLegendComment}
           onOpenProfile={openProfile}
           username={username}
+          onRemoveLocation={handleRemoveLegendLocation}
+          currentUserId={currentUserId}
+          isModerator={isModerator}
+          onReport={handleReport}
+          onRequireAuth={(msg) => requireAuth(typeof msg === "string" ? msg : "Sign in to continue.")}
         />
       )}
 
-      {view === "addLegend" && (
+      {view === "addLegend" && !session && (
+        <SignInPrompt message="Sign in to add a legend." onSignIn={() => requireAuth("Sign in to add a legend.")} />
+      )}
+
+      {view === "addLegend" && session && (
         <AddLegendView
           onCancel={() => setView("legends")}
           onSubmit={handleAddLegend}
@@ -781,30 +985,34 @@ export default function App() {
             } catch {
               // ignore storage errors, just proceed
             }
-            setView(username ? "home" : "chooseUsername");
-          }}
-        />
-      )}
-
-      {view === "chooseUsername" && (
-        <ChooseUsernameView
-          canCancel={!!username}
-          onCancel={() => setView("home")}
-          onChosen={(name) => {
-            setUsername(name);
-            try {
-              localStorage.setItem("myUsername", name);
-            } catch {
-              // ignore storage errors
-            }
             setView("home");
           }}
         />
       )}
 
+      {view === "auth" && <AuthView notice={authNotice} onCancel={() => setView(authReturnRef.current)} />}
+
+      {view === "resetPassword" && <ResetPasswordView onDone={() => setView("home")} />}
+
+      {view === "moderation" && isModerator && (
+        <ModerationView
+          reports={reports}
+          records={recordsByCategory}
+          legends={legends}
+          commentsByRecord={commentsByRecord}
+          commentsByLegend={commentsByLegend}
+          onDeleteTarget={handleModerationDelete}
+          onDismiss={resolveReportsFor}
+        />
+      )}
+
       {view === "subscribe" && <SubscribeView onCancel={() => setView(selectedCategory ? "category" : "home")} />}
 
-      {view === "submit" && (
+      {view === "submit" && !session && (
+        <SignInPrompt message="Sign in to post a record." onSignIn={() => requireAuth("Sign in to post a record.")} />
+      )}
+
+      {view === "submit" && session && (
         <SubmitView
           form={form}
           setForm={setForm}
@@ -833,7 +1041,8 @@ export default function App() {
   );
 }
 
-function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLegend, onAddComment, onDeleteComment, onOpenProfile, username }) {
+function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLegend, onAddComment, onDeleteComment, onOpenProfile, username, onRemoveLocation, currentUserId, isModerator, onReport, onRequireAuth }) {
+  const canManage = (userId) => isModerator || (!!currentUserId && userId === currentUserId);
   return (
     <div>
       <button onClick={onBack} className="flex items-center gap-1 text-sm text-amber-700 mb-4 hover:underline">
@@ -869,7 +1078,7 @@ function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLege
                   <Scroll size={24} />
                 </div>
               )}
-              <div className="min-w-0 flex-1 pr-6">
+              <div className="min-w-0 flex-1 pr-12">
                 <p className="text-xs text-amber-700 font-medium uppercase tracking-wide truncate">{l.category_label}</p>
                 <p className="text-sm font-semibold text-amber-950">{l.title}</p>
                 <p className="text-xs text-neutral-500 flex items-center gap-1 mt-0.5">
@@ -885,8 +1094,15 @@ function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLege
                   )}
                 </p>
                 <LocationLine
-                  entry={{ locationLabel: l.location_label, latitude: l.latitude, longitude: l.longitude }}
+                  entry={{
+                    locationLabel: l.location_label,
+                    latitude: l.latitude,
+                    longitude: l.longitude,
+                    hasLocation: l.has_location,
+                    locationVisibleFrom: l.location_visible_from,
+                  }}
                   size="small"
+                  onRemove={() => onRemoveLocation(l.id)}
                 />
                 <p className="text-sm text-neutral-600 mt-1">{l.description}</p>
                 <ReactionBar reactions={l.reactions} onReact={(key) => onReact(l.id, key)} size="small" />
@@ -897,15 +1113,33 @@ function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLege
                   onDelete={onDeleteComment}
                   size="small"
                   username={username}
+                  currentUserId={currentUserId}
+                  isModerator={isModerator}
+                  onReport={onReport}
+                  onRequireAuth={onRequireAuth}
                 />
               </div>
-              <button
-                onClick={() => onDelete(l.id)}
-                title="Delete this legend"
-                className="absolute top-2 right-2 text-neutral-300 hover:text-red-600 transition"
-              >
-                <Trash2 size={14} />
-              </button>
+              <div className="absolute top-2 right-2 flex items-center gap-2">
+                {l.user_id !== currentUserId && (
+                  <ReportButton
+                    targetType="legend"
+                    targetId={l.id}
+                    onReport={onReport}
+                    signedIn={!!currentUserId}
+                    onRequireAuth={onRequireAuth}
+                    size="small"
+                  />
+                )}
+                {canManage(l.user_id) && (
+                  <button
+                    onClick={() => onDelete(l.id)}
+                    title="Delete this legend"
+                    className="text-neutral-300 hover:text-red-600 transition"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>
@@ -1044,13 +1278,29 @@ function AddLegendView({ onCancel, onSubmit, onDone, onUseLocation }) {
             placeholder='e.g. "Newcastle" or "Ben Nevis summit"'
             className="w-full border border-amber-200 rounded-lg px-3 py-2 text-sm"
           />
-          <p className="text-xs text-neutral-400 mt-1">
-            Heads up: photos can carry hidden location data — check yours first if you'd rather not share exactly where it was taken.
+          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 mt-1">
+            Privacy: if your photo has GPS data, or you use your current location, the exact coordinates are saved. They stay
+            hidden for {LOCATION_DELAY_DAYS} days, then show publicly as a map pin. Don't share a location at or near your
+            home. Any signed-in member can remove a location later.
           </p>
-          {locationFromPhoto && latitude ? (
-            <p className="text-xs text-green-700 mt-2 flex items-center gap-1">
-              <MapPin size={13} /> Location found automatically from the photo ✓
-            </p>
+          {latitude ? (
+            <div className="flex items-center gap-3 mt-2">
+              <p className="text-xs text-green-700 flex items-center gap-1">
+                <MapPin size={13} />
+                {locationFromPhoto ? `Exact location found in the photo - hidden for ${LOCATION_DELAY_DAYS} days, then public` : `Current location captured - hidden for ${LOCATION_DELAY_DAYS} days, then public`}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setLatitude(null);
+                  setLongitude(null);
+                  setLocationFromPhoto(false);
+                }}
+                className="text-xs text-red-600 underline whitespace-nowrap"
+              >
+                Remove location
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -1074,7 +1324,7 @@ function AddLegendView({ onCancel, onSubmit, onDone, onUseLocation }) {
               className="flex items-center gap-1.5 mt-2 text-xs border border-amber-300 text-amber-800 hover:bg-amber-50 disabled:opacity-60 px-2.5 py-1.5 rounded-lg font-medium"
             >
               {locating ? <Loader2 size={13} className="animate-spin" /> : <MapPin size={13} />}
-              {locating ? "Getting location..." : latitude ? "Location captured ✓" : "Use my current location"}
+              {locating ? "Getting location..." : "Use my current location"}
             </button>
           )}
           {locationError && <p className="text-xs text-red-600 mt-1">{locationError}</p>}
@@ -1113,6 +1363,11 @@ function AddLegendView({ onCancel, onSubmit, onDone, onUseLocation }) {
                 onClick={() => {
                   setPhoto(null);
                   setPhotoPreview(null);
+                  if (locationFromPhoto) {
+                    setLatitude(null);
+                    setLongitude(null);
+                    setLocationFromPhoto(false);
+                  }
                   if (fileInputRef.current) fileInputRef.current.value = "";
                 }}
                 className="absolute -top-2 -right-2 bg-white border border-amber-300 rounded-full p-0.5"
@@ -1157,6 +1412,34 @@ function ProfileView({ name, records, legends, onBack, onOpenCategory }) {
     totalReactions += Object.values(l.reactions || {}).reduce((sum, n) => sum + n, 0);
   });
 
+  const points = [];
+  [...currentRecords, ...pastRecords].forEach(({ category, entry }) => {
+    if (entry.latitude && entry.longitude) {
+      points.push({
+        id: entry.id,
+        latitude: entry.latitude,
+        longitude: entry.longitude,
+        title: entry.title,
+        category,
+        photo: entry.photo,
+        kind: "record",
+      });
+    }
+  });
+  legendEntries.forEach((l) => {
+    if (l.latitude && l.longitude) {
+      points.push({
+        id: l.id,
+        latitude: l.latitude,
+        longitude: l.longitude,
+        title: l.title,
+        category: l.category_label,
+        photo: l.photo,
+        kind: "legend",
+      });
+    }
+  });
+
   return (
     <div>
       <button onClick={onBack} className="flex items-center gap-1 text-sm text-amber-700 mb-4 hover:underline">
@@ -1175,6 +1458,38 @@ function ProfileView({ name, records, legends, onBack, onOpenCategory }) {
           </p>
         </div>
       </div>
+
+      {points.length > 0 && (
+        <div className="mt-4 rounded-xl overflow-hidden border border-amber-200" style={{ height: "40vh", minHeight: 240 }}>
+          <MapContainer center={[54.5, -3]} zoom={5} style={{ height: "100%", width: "100%" }}>
+            <TileLayer
+              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            />
+            <FitBoundsToMarkers points={points} />
+            {points.map((p) => (
+              <Marker key={`${p.kind}-${p.id}`} position={[p.latitude, p.longitude]}>
+                <Popup>
+                  <div className="text-sm">
+                    {p.photo && (
+                      <img src={p.photo} alt={p.title} className="w-full h-24 object-cover rounded mb-1.5" />
+                    )}
+                    <p className="text-xs font-medium text-amber-700 uppercase tracking-wide">
+                      {p.category} {p.kind === "legend" && "· Legend"}
+                    </p>
+                    <p className="font-semibold text-amber-950">{p.title}</p>
+                    {p.kind === "record" && (
+                      <button onClick={() => onOpenCategory(p.category)} className="text-amber-700 underline text-xs mt-1">
+                        View record
+                      </button>
+                    )}
+                  </div>
+                </Popup>
+              </Marker>
+            ))}
+          </MapContainer>
+        </div>
+      )}
 
       {currentRecords.length === 0 && pastRecords.length === 0 && legendEntries.length === 0 ? (
         <p className="text-sm text-neutral-400 italic mt-6">No records found under this name yet.</p>
@@ -1448,98 +1763,314 @@ function LeaderboardView({ records, onBack, onOpenProfile }) {
   );
 }
 
-function ChooseUsernameView({ onChosen, canCancel, onCancel }) {
-  const [input, setInput] = useState("");
-  const [checking, setChecking] = useState(false);
+function SignInPrompt({ message, onSignIn }) {
+  return (
+    <div className="max-w-md mx-auto text-center py-12">
+      <User className="mx-auto text-amber-700 mb-2" size={28} />
+      <p className="text-neutral-700 mb-4">{message}</p>
+      <button
+        onClick={onSignIn}
+        className="bg-amber-800 hover:bg-amber-900 text-white px-5 py-2.5 rounded-lg text-sm font-semibold"
+      >
+        Sign in or create an account
+      </button>
+    </div>
+  );
+}
+
+const inputClass = "w-full border border-amber-200 rounded-lg px-3 py-2 text-sm";
+const primaryButtonClass =
+  "w-full bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white px-4 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2";
+
+function AuthView({ notice, onCancel }) {
+  const [mode, setMode] = useState("signin"); // signin | signup | forgot
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
+  const [adult, setAdult] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [takenNotice, setTakenNotice] = useState(false);
+  const [message, setMessage] = useState("");
 
-  async function handleSubmit(e) {
-    e.preventDefault();
-    const name = input.trim();
-    if (!name) return;
-    if (name.length > 30) {
-      setError("Keep it under 30 characters.");
-      return;
-    }
-    setChecking(true);
+  function switchMode(next) {
+    setMode(next);
     setError("");
-    setTakenNotice(false);
-
-    const { error: insertErr } = await supabase.from("members").insert({ username: name });
-    setChecking(false);
-
-    if (!insertErr) {
-      onChosen(name);
-      return;
-    }
-    // 23505 = already claimed by someone (possibly you, on another device).
-    // Not blocking — just flag it so they know, then let them confirm.
-    if (insertErr.code === "23505") {
-      setTakenNotice(true);
-      return;
-    }
-    setError("Couldn't save that right now. Try again.");
+    setMessage("");
   }
 
-  const name = input.trim();
+  async function handleSignIn(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    const { error: err } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+    setBusy(false);
+    if (err) {
+      setError(
+        /confirm/i.test(err.message)
+          ? "Please confirm your email first. Check your inbox for the link."
+          : "That email and password don't match."
+      );
+    }
+    // On success the app notices the new session and moves on by itself.
+  }
+
+  async function handleSignUp(e) {
+    e.preventDefault();
+    const username = name.trim();
+    if (username.length < 2 || username.length > 30) {
+      setError("Pick a username between 2 and 30 characters.");
+      return;
+    }
+    if (password.length < 8) {
+      setError("Use a password of at least 8 characters.");
+      return;
+    }
+    if (!adult) {
+      setError("You need to be 18 or over to join.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { data: free, error: freeErr } = await supabase.rpc("username_available", { p_name: username });
+    if (freeErr) {
+      setBusy(false);
+      setError("Couldn't check that username. Try again.");
+      return;
+    }
+    if (!free) {
+      setBusy(false);
+      setError(`"${username}" is already taken. Try another.`);
+      return;
+    }
+    const { data, error: err } = await supabase.auth.signUp({
+      email: email.trim(),
+      password,
+      options: { data: { username }, emailRedirectTo: window.location.origin },
+    });
+    setBusy(false);
+    if (err) {
+      const m = err.message || "";
+      if (/rate limit/i.test(m)) setError("Lots of people are signing up right now. Please try again in a little while.");
+      else if (/already registered/i.test(m)) setError("That email already has an account. Try signing in.");
+      else if (/database error/i.test(m)) setError("That username isn't available. Try another one.");
+      else if (/password/i.test(m)) setError("That password isn't strong enough. Try a longer one.");
+      else setError("Couldn't create the account. Check your details and try again.");
+      return;
+    }
+    if (!data.session) {
+      setMessage("Almost there! We've emailed you a link. Click it to finish creating your account.");
+    }
+    // If a session came back, the app signs you straight in.
+  }
+
+  async function handleForgot(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    const { error: err } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: window.location.origin,
+    });
+    setBusy(false);
+    if (err) setError("Couldn't send that right now. Try again in a little while.");
+    else setMessage("If that email has an account, a link to reset the password is on its way.");
+  }
 
   return (
     <div className="max-w-md mx-auto">
       <div className="flex items-center gap-2 mb-2">
         <User className="text-amber-800" size={22} />
-        <h2 className="text-lg font-bold text-amber-950">Pick a username</h2>
+        <h2 className="text-lg font-bold text-amber-950">
+          {mode === "signup" ? "Create your account" : mode === "forgot" ? "Reset your password" : "Sign in"}
+        </h2>
       </div>
-      <p className="text-sm text-neutral-500 mb-4">
-        This is what shows up on your records, comments, and the leaderboard. Used this one before on another device?
-        Just type it again.
-      </p>
+      {notice && mode !== "forgot" && (
+        <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-3">{notice}</p>
+      )}
 
-      {takenNotice ? (
-        <div className="space-y-3">
-          <div className="text-sm bg-amber-50 text-amber-800 border border-amber-200 rounded-lg px-3 py-2">
-            Heads up — someone's already using "{name}". You can still carry on as "{name}" if you like, or pick
-            something else.
-          </div>
-          <button
-            onClick={() => onChosen(name)}
-            className="w-full bg-amber-800 hover:bg-amber-900 text-white px-4 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2"
-          >
-            <Check size={16} /> Continue as "{name}"
+      {message ? (
+        <div className="text-sm bg-green-50 text-green-800 border border-green-200 rounded-lg px-3 py-3 mb-3">{message}</div>
+      ) : mode === "signin" ? (
+        <form onSubmit={handleSignIn} className="space-y-3">
+          <input type="email" required placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputClass} autoFocus />
+          <input type="password" required placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} />
+          {error && <div className="text-sm bg-red-50 text-red-700 border border-red-200 rounded-lg px-3 py-2">{error}</div>}
+          <button type="submit" disabled={busy} className={primaryButtonClass}>
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <LogIn size={16} />}
+            {busy ? "Signing in..." : "Sign in"}
           </button>
-          <button
-            type="button"
-            onClick={() => setTakenNotice(false)}
-            className="w-full text-sm text-neutral-500 hover:underline"
-          >
-            Pick a different username instead
+          <button type="button" onClick={() => switchMode("forgot")} className="w-full text-sm text-neutral-500 hover:underline">
+            Forgot your password?
+          </button>
+        </form>
+      ) : mode === "signup" ? (
+        <form onSubmit={handleSignUp} className="space-y-3">
+          <div>
+            <input type="text" required placeholder="Username (this is what others see)" value={name} onChange={(e) => setName(e.target.value)} className={inputClass} autoFocus maxLength={30} />
+            <p className="text-xs text-neutral-400 mt-1">Your username can't be changed later, so pick one you'll be happy with.</p>
+          </div>
+          <input type="email" required placeholder="Email (kept private)" value={email} onChange={(e) => setEmail(e.target.value)} className={inputClass} />
+          <input type="password" required placeholder="Password (8+ characters)" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} />
+          <label className="flex items-start gap-2 text-sm text-neutral-700">
+            <input type="checkbox" checked={adult} onChange={(e) => setAdult(e.target.checked)} className="mt-1" />
+            <span>I'm 18 or over, and I've read the rules.</span>
+          </label>
+          {error && <div className="text-sm bg-red-50 text-red-700 border border-red-200 rounded-lg px-3 py-2">{error}</div>}
+          <button type="submit" disabled={busy} className={primaryButtonClass}>
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
+            {busy ? "Creating..." : "Create account"}
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={handleForgot} className="space-y-3">
+          <p className="text-sm text-neutral-500">Enter your email and we'll send you a link to choose a new password.</p>
+          <input type="email" required placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} className={inputClass} autoFocus />
+          {error && <div className="text-sm bg-red-50 text-red-700 border border-red-200 rounded-lg px-3 py-2">{error}</div>}
+          <button type="submit" disabled={busy} className={primaryButtonClass}>
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <Mail size={16} />}
+            {busy ? "Sending..." : "Send reset link"}
+          </button>
+        </form>
+      )}
+
+      <div className="mt-4 space-y-2 text-center text-sm">
+        {mode === "signin" && (
+          <button onClick={() => switchMode("signup")} className="text-amber-800 hover:underline block w-full">
+            New here? Create an account
+          </button>
+        )}
+        {mode !== "signin" && (
+          <button onClick={() => switchMode("signin")} className="text-amber-800 hover:underline block w-full">
+            Back to sign in
+          </button>
+        )}
+        <button onClick={onCancel} className="text-neutral-500 hover:underline block w-full">
+          Just browsing for now
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ResetPasswordView({ onDone }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    if (password.length < 8) {
+      setError("Use a password of at least 8 characters.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { error: err } = await supabase.auth.updateUser({ password });
+    setBusy(false);
+    if (err) setError("Couldn't change the password. The link may have expired, so request a new one.");
+    else setDone(true);
+  }
+
+  return (
+    <div className="max-w-md mx-auto">
+      <h2 className="text-lg font-bold text-amber-950 mb-3">Choose a new password</h2>
+      {done ? (
+        <div className="space-y-3">
+          <div className="text-sm bg-green-50 text-green-800 border border-green-200 rounded-lg px-3 py-3">
+            Password changed. You're signed in.
+          </div>
+          <button onClick={onDone} className={primaryButtonClass}>
+            Go to the site
           </button>
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-3">
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="e.g. Dave, or Dave S."
-            autoFocus
-            className="w-full border border-amber-200 rounded-lg px-3 py-2 text-sm"
-          />
+          <input type="password" required placeholder="New password (8+ characters)" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} autoFocus />
           {error && <div className="text-sm bg-red-50 text-red-700 border border-red-200 rounded-lg px-3 py-2">{error}</div>}
-          <button
-            type="submit"
-            disabled={checking}
-            className="w-full bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white px-4 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2"
-          >
-            {checking ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
-            {checking ? "Saving..." : "Continue"}
+          <button type="submit" disabled={busy} className={primaryButtonClass}>
+            {busy ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
+            {busy ? "Saving..." : "Save new password"}
           </button>
-          {canCancel && (
-            <button type="button" onClick={onCancel} className="w-full text-sm text-neutral-500 hover:underline">
-              Cancel
-            </button>
-          )}
         </form>
+      )}
+    </div>
+  );
+}
+
+function ModerationView({ reports, records, legends, commentsByRecord, commentsByLegend, onDeleteTarget, onDismiss }) {
+  function findTarget(r) {
+    if (r.target_type === "record") {
+      for (const [category, entries] of Object.entries(records)) {
+        const e = entries.find((x) => x.id === r.target_id);
+        if (e) return { title: e.title, by: e.holderName, photo: e.photo, text: e.description, where: category };
+      }
+    } else if (r.target_type === "legend") {
+      const l = legends.find((x) => x.id === r.target_id);
+      if (l) return { title: l.title, by: l.holder_name, photo: l.photo, text: l.description, where: "Legends" };
+    } else {
+      const all = [...Object.values(commentsByRecord).flat(), ...Object.values(commentsByLegend).flat()];
+      const c = all.find((x) => x.id === r.target_id);
+      if (c) return { title: "Comment", by: c.commenter_name, text: c.comment_text, where: "" };
+    }
+    return null;
+  }
+
+  return (
+    <div>
+      <h2 className="text-lg font-bold text-amber-950 mb-1 flex items-center gap-2">
+        <ShieldCheck size={20} /> Moderation
+      </h2>
+      <p className="text-sm text-neutral-500 mb-4">
+        Posts members have reported. Delete one that breaks the rules, or dismiss the report if it's fine.
+      </p>
+
+      {reports.length === 0 ? (
+        <div className="text-center py-16 text-neutral-500 border border-dashed border-amber-300 rounded-xl">
+          No open reports. All quiet.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {reports.map((r) => {
+            const t = findTarget(r);
+            return (
+              <div key={r.id} className="border border-amber-200 rounded-xl p-3 bg-white">
+                <p className="text-xs text-red-700 font-medium">
+                  {r.reason} <span className="text-neutral-400 font-normal">· {r.target_type} · {formatDate(r.created_at)}</span>
+                </p>
+                {r.details && <p className="text-xs text-neutral-600 mt-1">"{r.details}"</p>}
+                {t ? (
+                  <div className="flex gap-3 items-start mt-2 bg-amber-50/50 border border-amber-100 rounded-lg p-2">
+                    {t.photo && <img src={t.photo} alt="" className="w-14 h-14 object-cover rounded-md bg-amber-100 flex-shrink-0" />}
+                    <div className="min-w-0">
+                      <p className="text-xs text-amber-700 uppercase tracking-wide truncate">{t.where}</p>
+                      <p className="text-sm font-semibold text-amber-950">{t.title}</p>
+                      <p className="text-xs text-neutral-500">by {t.by}</p>
+                      <p className="text-xs text-neutral-600 mt-1">{t.text}</p>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-neutral-400 italic mt-2">This post has already been removed.</p>
+                )}
+                <div className="flex gap-3 mt-3">
+                  {t && (
+                    <button
+                      onClick={() => onDeleteTarget(r)}
+                      className="text-xs bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg font-medium"
+                    >
+                      Delete post
+                    </button>
+                  )}
+                  <button
+                    onClick={() => onDismiss(r)}
+                    className="text-xs border border-amber-300 text-amber-800 hover:bg-amber-50 px-3 py-1.5 rounded-lg font-medium"
+                  >
+                    {t ? "Dismiss report" : "Clear"}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -1596,29 +2127,8 @@ function SubscribeView({ onCancel }) {
     e.preventDefault();
     if (!email.trim()) return;
     setStatus("saving");
-    const cleanEmail = email.trim().toLowerCase();
-
-    const { error: insertError } = await supabase
-      .from("subscribers")
-      .insert({ email: cleanEmail, frequency });
-
-    if (!insertError) {
-      setStatus("done");
-      return;
-    }
-
-    // 23505 = unique constraint violation, meaning this email is already
-    // subscribed — switch to updating their frequency preference instead.
-    if (insertError.code === "23505") {
-      const { error: updateError } = await supabase
-        .from("subscribers")
-        .update({ frequency })
-        .eq("email", cleanEmail);
-      setStatus(updateError ? "error" : "done");
-      return;
-    }
-
-    setStatus("error");
+    const { error } = await supabase.rpc("subscribe", { p_email: email.trim(), p_frequency: frequency });
+    setStatus(error ? "error" : "done");
   }
 
   return (
@@ -1844,15 +2354,43 @@ function ReactionBar({ reactions, onReact, size = "normal", readOnly = false }) 
   );
 }
 
-function LocationLine({ entry, size = "normal" }) {
-  if (!entry.locationLabel && !(entry.latitude && entry.longitude)) return null;
+function LocationLine({ entry, size = "normal", onRemove }) {
+  const hasVisible = !!entry.locationLabel || !!(entry.latitude && entry.longitude);
+  const isHidden = !hasVisible && !!entry.hasLocation;
+  if (!hasVisible && !isHidden) return null;
+
   const textClass = size === "small" ? "text-xs" : "text-sm";
+  const iconSize = size === "small" ? 11 : 12;
   const mapUrl =
     entry.latitude && entry.longitude ? `https://www.google.com/maps?q=${entry.latitude},${entry.longitude}` : null;
 
+  const removeButton = onRemove && (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onRemove();
+      }}
+      className="text-red-600 underline ml-2"
+    >
+      remove location
+    </button>
+  );
+
+  if (isHidden) {
+    const visibleFrom = entry.locationVisibleFrom ? formatDate(entry.locationVisibleFrom) : null;
+    return (
+      <p className={`text-neutral-400 flex flex-wrap items-center gap-1 mt-0.5 ${textClass}`}>
+        <MapPin size={iconSize} />
+        Location hidden for now{visibleFrom ? ` — shown from ${visibleFrom}` : ""}
+        {removeButton}
+      </p>
+    );
+  }
+
   return (
-    <p className={`text-neutral-500 flex items-center gap-1 mt-0.5 ${textClass}`}>
-      <MapPin size={size === "small" ? 11 : 12} />
+    <p className={`text-neutral-500 flex flex-wrap items-center gap-1 mt-0.5 ${textClass}`}>
+      <MapPin size={iconSize} />
       {entry.locationLabel || "Location"}
       {mapUrl && (
         <a
@@ -1865,11 +2403,131 @@ function LocationLine({ entry, size = "normal" }) {
           view on map
         </a>
       )}
+      {removeButton}
     </p>
   );
 }
 
-function CommentsSection({ recordId, comments, onAdd, onDelete, size = "normal", username }) {
+const REPORT_REASONS = [
+  "Not about drinking",
+  "Fake or misleading",
+  "Offensive or inappropriate",
+  "Shows someone's home or personal details",
+  "Spam",
+  "Something else",
+];
+
+// A small flag that opens a short form. Signed-out visitors are sent to sign in first.
+function ReportButton({ targetType, targetId, onReport, signedIn, onRequireAuth, size = "normal" }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState(REPORT_REASONS[0]);
+  const [details, setDetails] = useState("");
+  const [status, setStatus] = useState("idle"); // idle | sending | ok | duplicate | error
+
+  async function submit(e) {
+    e.preventDefault();
+    setStatus("sending");
+    const result = await onReport(targetType, targetId, reason, details.trim());
+    if (result === "auth") {
+      setStatus("idle");
+      setOpen(false);
+      return;
+    }
+    setStatus(result);
+  }
+
+  return (
+    <span className="relative inline-block">
+      <button
+        type="button"
+        title="Report this"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!signedIn) {
+            onRequireAuth("Sign in to report a post.");
+            return;
+          }
+          setOpen((o) => !o);
+          setStatus("idle");
+        }}
+        className="text-neutral-300 hover:text-amber-700 transition"
+      >
+        <Flag size={size === "small" ? 12 : 14} />
+      </button>
+      {open && (
+        <div
+          className="absolute right-0 z-20 mt-1 w-64 bg-white border border-amber-200 rounded-lg shadow-lg p-3 text-xs text-left"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {status === "ok" ? (
+            <div className="space-y-2">
+              <p className="text-neutral-700">Thanks. A moderator will take a look.</p>
+              <button type="button" onClick={() => setOpen(false)} className="text-amber-700 underline">
+                Close
+              </button>
+            </div>
+          ) : status === "duplicate" ? (
+            <div className="space-y-2">
+              <p className="text-neutral-700">You've already reported this one.</p>
+              <button type="button" onClick={() => setOpen(false)} className="text-amber-700 underline">
+                Close
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={submit} className="space-y-2">
+              <p className="font-medium text-amber-950">Report this post</p>
+              <select
+                value={reason}
+                onChange={(e) => setReason(e.target.value)}
+                className="w-full border border-amber-200 rounded-lg px-2 py-1.5 text-xs"
+              >
+                {REPORT_REASONS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+              <textarea
+                rows={2}
+                maxLength={500}
+                value={details}
+                onChange={(e) => setDetails(e.target.value)}
+                placeholder="Anything else a moderator should know? (optional)"
+                className="w-full border border-amber-200 rounded-lg px-2 py-1.5 text-xs"
+              />
+              {status === "error" && <p className="text-red-600">Couldn't send that. Try again.</p>}
+              <div className="flex gap-3 items-center">
+                <button
+                  type="submit"
+                  disabled={status === "sending"}
+                  className="bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white px-2.5 py-1 rounded-lg font-medium"
+                >
+                  {status === "sending" ? "Sending..." : "Send report"}
+                </button>
+                <button type="button" onClick={() => setOpen(false)} className="text-neutral-500 underline">
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+    </span>
+  );
+}
+
+function CommentsSection({
+  recordId,
+  comments,
+  onAdd,
+  onDelete,
+  size = "normal",
+  username,
+  currentUserId,
+  isModerator,
+  onReport,
+  onRequireAuth,
+}) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
   const [posting, setPosting] = useState(false);
@@ -1896,38 +2554,65 @@ function CommentsSection({ recordId, comments, onAdd, onDelete, size = "normal",
 
       {open && (
         <div className="mt-2 space-y-2">
-          {comments.map((c) => (
-            <div key={c.id} className="flex items-start justify-between gap-2 bg-amber-50/60 border border-amber-100 rounded-lg px-2.5 py-1.5">
-              <p className={textClass}>
-                <span className="font-medium text-amber-950">{c.commenter_name}</span>{" "}
-                <span className="text-neutral-600">{c.comment_text}</span>
-              </p>
-              <button
-                onClick={() => onDelete(recordId, c.id)}
-                title="Delete comment"
-                className="text-neutral-300 hover:text-red-600 flex-shrink-0"
+          {comments.map((c) => {
+            const canDelete = isModerator || (!!currentUserId && c.user_id === currentUserId);
+            return (
+              <div
+                key={c.id}
+                className="flex items-start justify-between gap-2 bg-amber-50/60 border border-amber-100 rounded-lg px-2.5 py-1.5"
               >
-                <Trash2 size={12} />
-              </button>
-            </div>
-          ))}
+                <p className={textClass}>
+                  <span className="font-medium text-amber-950">{c.commenter_name}</span>{" "}
+                  <span className="text-neutral-600">{c.comment_text}</span>
+                </p>
+                <span className="flex items-center gap-1.5 flex-shrink-0">
+                  {c.user_id !== currentUserId && (
+                    <ReportButton
+                      targetType="comment"
+                      targetId={c.id}
+                      onReport={onReport}
+                      signedIn={!!currentUserId}
+                      onRequireAuth={onRequireAuth}
+                      size="small"
+                    />
+                  )}
+                  {canDelete && (
+                    <button
+                      onClick={() => onDelete(recordId, c.id)}
+                      title="Delete comment"
+                      className="text-neutral-300 hover:text-red-600"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </span>
+              </div>
+            );
+          })}
 
-          <form onSubmit={handlePost} className="flex flex-col sm:flex-row gap-1.5">
-            <input
-              type="text"
-              placeholder="Say something..."
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              className="border border-amber-200 rounded-lg px-2 py-1 text-xs flex-1"
-            />
-            <button
-              type="submit"
-              disabled={posting}
-              className="bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white px-2.5 py-1 rounded-lg text-xs font-medium flex-shrink-0"
-            >
-              {posting ? "..." : "Post"}
+          {currentUserId ? (
+            <form onSubmit={handlePost} className="flex flex-col sm:flex-row gap-1.5">
+              <input
+                type="text"
+                placeholder="Say something..."
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                maxLength={500}
+                className="border border-amber-200 rounded-lg px-2 py-1 text-xs flex-1"
+              />
+              <button
+                type="submit"
+                disabled={posting}
+                className="bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white px-2.5 py-1 rounded-lg text-xs font-medium flex-shrink-0"
+              >
+                {posting ? "..." : "Post"}
+              </button>
+            </form>
+          ) : (
+            <button onClick={() => onRequireAuth("Sign in to comment.")} className="text-xs text-amber-700 underline">
+              Sign in to comment
             </button>
-          </form>
+          )}
         </div>
       )}
     </div>
@@ -1947,7 +2632,13 @@ function CategoryView({
   onDeleteComment,
   onOpenProfile,
   username,
+  onRemoveLocation,
+  currentUserId,
+  isModerator,
+  onReport,
+  onRequireAuth,
 }) {
+  const canManage = (userId) => isModerator || (!!currentUserId && userId === currentUserId);
   const [current, ...past] = entries;
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(category);
@@ -2007,16 +2698,18 @@ function CategoryView({
       ) : (
         <h2 className="text-lg font-bold text-amber-950 mb-3 flex items-center gap-2">
           {category}
-          <button
-            onClick={() => {
-              setDraft(category);
-              setEditing(true);
-            }}
-            className="text-neutral-300 hover:text-amber-700 transition"
-            title="Rename category"
-          >
-            <Pencil size={15} />
-          </button>
+          {isModerator && (
+            <button
+              onClick={() => {
+                setDraft(category);
+                setEditing(true);
+              }}
+              className="text-neutral-300 hover:text-amber-700 transition"
+              title="Rename category"
+            >
+              <Pencil size={15} />
+            </button>
+          )}
         </h2>
       )}
 
@@ -2029,13 +2722,26 @@ function CategoryView({
         </div>
       ) : (
         <div className="border border-amber-200 rounded-xl p-4 bg-white relative">
-          <button
-            onClick={() => onDelete(category, current.id)}
-            title="Delete this record"
-            className="absolute top-3 right-3 text-neutral-300 hover:text-red-600 transition"
-          >
-            <Trash2 size={16} />
-          </button>
+          <div className="absolute top-3 right-3 flex items-center gap-2">
+            {current.userId !== currentUserId && (
+              <ReportButton
+                targetType="record"
+                targetId={current.id}
+                onReport={onReport}
+                signedIn={!!currentUserId}
+                onRequireAuth={onRequireAuth}
+              />
+            )}
+            {canManage(current.userId) && (
+              <button
+                onClick={() => onDelete(category, current.id)}
+                title="Delete this record"
+                className="text-neutral-300 hover:text-red-600 transition"
+              >
+                <Trash2 size={16} />
+              </button>
+            )}
+          </div>
           <div className="flex flex-col sm:flex-row gap-4">
             <img
               src={current.photo}
@@ -2044,7 +2750,7 @@ function CategoryView({
             />
             <div className="flex-1">
               <p className="text-xs font-medium text-amber-700 uppercase tracking-wide">Current record holder</p>
-              <h3 className="text-lg font-bold text-amber-950 mt-1 pr-6">{current.title}</h3>
+              <h3 className="text-lg font-bold text-amber-950 mt-1 pr-14">{current.title}</h3>
               <p className="text-sm text-neutral-700 flex items-center gap-1 mt-1">
                 <User size={13} />
                 <button onClick={() => onOpenProfile(current.holderName)} className="hover:underline hover:text-amber-800">
@@ -2054,7 +2760,7 @@ function CategoryView({
               <p className="text-xs text-neutral-400 flex items-center gap-1 mt-0.5">
                 <Calendar size={12} /> {formatDate(current.date)}
               </p>
-              <LocationLine entry={current} />
+              <LocationLine entry={current} onRemove={() => onRemoveLocation(category, current.id)} />
               <p className="text-sm text-neutral-600 mt-2 whitespace-pre-wrap">{current.description}</p>
               <ReactionBar reactions={current.reactions} onReact={(key) => onReact(category, current.id, key)} />
               <CommentsSection
@@ -2063,6 +2769,10 @@ function CategoryView({
                 onAdd={onAddComment}
                 onDelete={onDeleteComment}
                 username={username}
+                currentUserId={currentUserId}
+                isModerator={isModerator}
+                onReport={onReport}
+                onRequireAuth={onRequireAuth}
               />
             </div>
           </div>
@@ -2076,7 +2786,7 @@ function CategoryView({
             {past.map((e) => (
               <div key={e.id} className="flex gap-3 items-start border border-amber-100 rounded-lg p-2 bg-amber-50/40 relative">
                 <img src={e.photo} alt={e.title} className="w-16 h-16 object-cover rounded-md bg-amber-100 flex-shrink-0" />
-                <div className="min-w-0 flex-1 pr-6">
+                <div className="min-w-0 flex-1 pr-12">
                   <p className="text-sm font-medium text-amber-950 truncate">{e.title}</p>
                   <p className="text-xs text-neutral-500 flex items-center gap-1">
                     <User size={11} />
@@ -2086,7 +2796,7 @@ function CategoryView({
                     <span className="mx-1">·</span>
                     <Calendar size={11} /> {formatDate(e.date)}
                   </p>
-                  <LocationLine entry={e} size="small" />
+                  <LocationLine entry={e} size="small" onRemove={() => onRemoveLocation(category, e.id)} />
                   <ReactionBar reactions={e.reactions} onReact={(key) => onReact(category, e.id, key)} size="small" />
                   <CommentsSection
                     recordId={e.id}
@@ -2095,15 +2805,33 @@ function CategoryView({
                     onDelete={onDeleteComment}
                     size="small"
                     username={username}
+                    currentUserId={currentUserId}
+                    isModerator={isModerator}
+                    onReport={onReport}
+                    onRequireAuth={onRequireAuth}
                   />
                 </div>
-                <button
-                  onClick={() => onDelete(category, e.id)}
-                  title="Delete this record"
-                  className="absolute top-2 right-2 text-neutral-300 hover:text-red-600 transition"
-                >
-                  <Trash2 size={14} />
-                </button>
+                <div className="absolute top-2 right-2 flex items-center gap-2">
+                  {e.userId !== currentUserId && (
+                    <ReportButton
+                      targetType="record"
+                      targetId={e.id}
+                      onReport={onReport}
+                      signedIn={!!currentUserId}
+                      onRequireAuth={onRequireAuth}
+                      size="small"
+                    />
+                  )}
+                  {canManage(e.userId) && (
+                    <button
+                      onClick={() => onDelete(category, e.id)}
+                      title="Delete this record"
+                      className="text-neutral-300 hover:text-red-600 transition"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -2204,13 +2932,27 @@ function SubmitView({
             onChange={(e) => setForm((f) => ({ ...f, locationLabel: e.target.value }))}
             className="w-full border border-amber-200 rounded-lg px-3 py-2 text-sm"
           />
-          <p className="text-xs text-neutral-400 mt-1">
-            Heads up: photos can carry hidden location data — check yours first if you'd rather not share exactly where it was taken.
+          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 mt-1">
+            Privacy: if your photo has GPS data, or you use your current location, the exact coordinates are saved. They stay
+            hidden for {LOCATION_DELAY_DAYS} days, then show publicly as a map pin. Don't share a location at or near your
+            home. Any signed-in member can remove a location from a record later.
           </p>
-          {form.locationFromPhoto && form.latitude ? (
-            <p className="text-xs text-green-700 mt-2 flex items-center gap-1">
-              <MapPin size={13} /> Location found automatically from your photo ✓
-            </p>
+          {form.latitude ? (
+            <div className="flex items-center gap-3 mt-2">
+              <p className="text-xs text-green-700 flex items-center gap-1">
+                <MapPin size={13} />
+                {form.locationFromPhoto
+                  ? `Exact location found in your photo - hidden for ${LOCATION_DELAY_DAYS} days, then public`
+                  : `Current location captured - hidden for ${LOCATION_DELAY_DAYS} days, then public`}
+              </p>
+              <button
+                type="button"
+                onClick={() => setForm((f) => ({ ...f, latitude: null, longitude: null, locationFromPhoto: false }))}
+                className="text-xs text-red-600 underline whitespace-nowrap"
+              >
+                Remove location
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -2232,7 +2974,7 @@ function SubmitView({
               className="flex items-center gap-1.5 mt-2 text-xs border border-amber-300 text-amber-800 hover:bg-amber-50 disabled:opacity-60 px-2.5 py-1.5 rounded-lg font-medium"
             >
               {locating ? <Loader2 size={13} className="animate-spin" /> : <MapPin size={13} />}
-              {locating ? "Getting location..." : form.latitude ? "Location captured ✓" : "Use my current location"}
+              {locating ? "Getting location..." : "Use my current location"}
             </button>
           )}
           {locationError && <p className="text-xs text-red-600 mt-1">{locationError}</p>}
@@ -2297,7 +3039,12 @@ function SubmitView({
               <button
                 type="button"
                 onClick={() => {
-                  setForm((f) => ({ ...f, photo: null, photoPreview: null }));
+                  setForm((f) => ({
+                    ...f,
+                    photo: null,
+                    photoPreview: null,
+                    ...(f.locationFromPhoto ? { latitude: null, longitude: null, locationFromPhoto: false } : {}),
+                  }));
                   if (fileInputRef.current) fileInputRef.current.value = "";
                 }}
                 className="absolute -top-2 -right-2 bg-white border border-amber-300 rounded-full p-0.5"
