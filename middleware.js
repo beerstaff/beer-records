@@ -30,7 +30,7 @@ export default function middleware(request) {
   return new Response("Authentication required", {
     status: 401,
     headers: {
-      "WWW-Authenticate": 'Basic realm="Book of Guinless Records"',
+      "WWW-Authenticate": 'Basic realm="Hold my Pint"',
     },
   });
 }
