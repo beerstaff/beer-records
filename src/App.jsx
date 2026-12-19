@@ -95,6 +95,8 @@ const POSTING_RULES = [
 
 const RECORD_RULES = [
   "A record must be about a pint or pint-drinking (strength, location, temperature, altitude, speed, and so on).",
+  "Records are about how, where and when you drank, not how good or rare the beer is.",
+  "If your claim depends on the beer (like \"strongest pint\"), say which beer, and its strength, in your description.",
   "New submissions become the current holder for that category — the previous holder moves into the past holders list automatically.",
   "You can create a brand new category if yours doesn't fit an existing one.",
   "Records can be beaten at any time by a better submission in the same category — that's the whole point.",
@@ -487,14 +489,28 @@ export default function App() {
     if (!window.confirm("Delete this record permanently? This can't be undone.")) return;
 
     const previousEntries = recordsByCategory[category] || [];
+    const previousCategories = categories;
+    const wasViewing = view === "category" && selectedCategory === category;
+    // Deleting the last record removes the category too (the database does the
+    // same). If any records are left, the category stays.
+    const nowEmpty = previousEntries.filter((e) => e.id !== entryId).length === 0;
+
     setRecordsByCategory((prev) => ({
       ...prev,
       [category]: prev[category].filter((e) => e.id !== entryId),
     }));
+    if (nowEmpty) {
+      setCategories((prev) => prev.filter((c) => c !== category));
+      if (wasViewing) setView("home");
+    }
 
     const { data, error } = await supabase.from("records").delete().eq("id", entryId).select("id");
     if (error || !data || data.length === 0) {
       setRecordsByCategory((prev) => ({ ...prev, [category]: previousEntries }));
+      if (nowEmpty) {
+        setCategories(previousCategories);
+        if (wasViewing) setView("category");
+      }
       alert(error ? "Couldn't delete that record. Try again." : "You can only delete your own records.");
     }
   }
@@ -707,6 +723,11 @@ export default function App() {
     }
     const id = report.target_id;
     if (report.target_type === "record") {
+      // If that was the last record in its category, the category goes too.
+      const emptied = Object.entries(recordsByCategory).find(
+        ([, entries]) => entries.some((e) => e.id === id) && entries.every((e) => e.id === id)
+      );
+      if (emptied) setCategories((prev) => prev.filter((c) => c !== emptied[0]));
       setRecordsByCategory((prev) => {
         const next = {};
         Object.entries(prev).forEach(([cat, entries]) => {
@@ -1134,7 +1155,7 @@ function LegendsView({ legends, onBack, onAdd, onDelete, onReact, commentsByLege
                   <button
                     onClick={() => onDelete(l.id)}
                     title="Delete this legend"
-                    className="text-neutral-300 hover:text-red-600 transition"
+                    className="text-neutral-500 hover:text-red-600 transition"
                   >
                     <Trash2 size={14} />
                   </button>
@@ -2450,7 +2471,7 @@ function ReportButton({ targetType, targetId, onReport, signedIn, onRequireAuth,
           setOpen((o) => !o);
           setStatus("idle");
         }}
-        className="text-neutral-300 hover:text-amber-700 transition"
+        className="text-neutral-500 hover:text-amber-700 transition"
       >
         <Flag size={size === "small" ? 12 : 14} />
       </button>
@@ -2580,7 +2601,7 @@ function CommentsSection({
                     <button
                       onClick={() => onDelete(recordId, c.id)}
                       title="Delete comment"
-                      className="text-neutral-300 hover:text-red-600"
+                      className="text-neutral-500 hover:text-red-600"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -2704,7 +2725,7 @@ function CategoryView({
                 setDraft(category);
                 setEditing(true);
               }}
-              className="text-neutral-300 hover:text-amber-700 transition"
+              className="text-neutral-500 hover:text-amber-700 transition"
               title="Rename category"
             >
               <Pencil size={15} />
@@ -2736,7 +2757,7 @@ function CategoryView({
               <button
                 onClick={() => onDelete(category, current.id)}
                 title="Delete this record"
-                className="text-neutral-300 hover:text-red-600 transition"
+                className="text-neutral-500 hover:text-red-600 transition"
               >
                 <Trash2 size={16} />
               </button>
@@ -2826,7 +2847,7 @@ function CategoryView({
                     <button
                       onClick={() => onDelete(category, e.id)}
                       title="Delete this record"
-                      className="text-neutral-300 hover:text-red-600 transition"
+                      className="text-neutral-500 hover:text-red-600 transition"
                     >
                       <Trash2 size={14} />
                     </button>
@@ -3003,7 +3024,7 @@ function SubmitView({
             value={form.description}
             onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
             className="w-full border border-amber-200 rounded-lg px-3 py-2 text-sm"
-            placeholder="Explain the achievement, how it was measured, witnesses etc."
+            placeholder="How, where and when you drank it. If your record depends on the beer (like strength), say which beer and its strength. Name anyone who watched."
           />
         </div>
 
